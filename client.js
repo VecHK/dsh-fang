@@ -276,7 +276,7 @@ window.__ModuleLoader__.load({
             label: '信念',
             detail: `在用 ${counts?.beliefs.active ?? 0} · 被质疑 ${counts?.beliefs.challenged ?? 0} · 退场 ${counts?.beliefs.retired ?? 0}`,
           }),
-          Stat({ value: counts?.needs ?? 0, label: '需要假设', detail: '他的“真正需要”只是假设' }),
+          Stat({ value: counts?.needs ?? 0, label: '需要假设', detail: 'Ta 的“真正需要”只是假设' }),
           Stat({
             value: counts?.habits.total ?? 0,
             label: '习性',
@@ -424,7 +424,7 @@ window.__ModuleLoader__.load({
           { className: 'fang-grid2' },
           h(
             Card,
-            { title: '他对世界的看法（最近一次分析）' },
+            { title: 'Ta 对世界的看法（最近一次分析）' },
             state.worldview
               ? h(
                   'dl',
@@ -438,7 +438,7 @@ window.__ModuleLoader__.load({
           ),
           h(
             Card,
-            { title: '他真正需要什么（假设）' },
+            { title: 'Ta 真正需要什么（假设）' },
             needs.length === 0
               ? h('div', { className: 'fang-empty' }, '还没有假设。')
               : needs.map((need) =>

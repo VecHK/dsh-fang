@@ -276,7 +276,7 @@ window.__ModuleLoader__.load({
             label: '信念',
             detail: `在用 ${counts?.beliefs.active ?? 0} · 被质疑 ${counts?.beliefs.challenged ?? 0} · 退场 ${counts?.beliefs.retired ?? 0}`,
           }),
-          Stat({ value: counts?.needs ?? 0, label: '需要假设', detail: 'Ta 的“真正需要”只是假设' }),
+          Stat({ value: counts?.needs ?? 0, label: '需要假设', detail: '主人的“真正需要”只是假设' }),
           Stat({
             value: counts?.habits.total ?? 0,
             label: '习性',
@@ -424,7 +424,7 @@ window.__ModuleLoader__.load({
           { className: 'fang-grid2' },
           h(
             Card,
-            { title: 'Ta 对世界的看法（最近一次分析）' },
+            { title: '主人对世界的看法（最近一次分析）' },
             state.worldview
               ? h(
                   'dl',
@@ -438,7 +438,7 @@ window.__ModuleLoader__.load({
           ),
           h(
             Card,
-            { title: 'Ta 真正需要什么（假设）' },
+            { title: '主人真正需要什么（假设）' },
             needs.length === 0
               ? h('div', { className: 'fang-empty' }, '还没有假设。')
               : needs.map((need) =>
@@ -907,7 +907,7 @@ window.__ModuleLoader__.load({
               { className: 'fang-detail' },
               h('summary', null, '查看重要详情（原文摘录）'),
               h('div', { className: 'fang-kv' },
-                h('dt', null, 'Ta 当时说'),
+                h('dt', null, '主人当时说'),
                 h('dd', null, detail.userText || '（空）'),
                 h('dt', null, 'Fang 当时说'),
                 h('dd', null, detail.assistantText || '（空）'),

@@ -9,8 +9,15 @@ import {
 import {
   buildMemoryContext,
   buildMemoryQueryInput,
+  MEMORY_CLASSIFY_SYSTEM_PROMPT,
+  MEMORY_QUERY_SYSTEM_PROMPT,
   memoryQueryProgramFormatNote,
 } from '../memory-prompts.js'
+import {
+  APPRAISAL_SYSTEM_PROMPT,
+  HABIT_REVIEW_SYSTEM_PROMPT,
+  PERSONA_TEXT,
+} from '../prompts.js'
 import {
   extractQueryProgram,
   fallbackRecall,
@@ -62,6 +69,21 @@ test('memory taxonomy: fixed vocabulary, valid cues, importance', () => {
   })
   assert.equal(isExplicitRemember('请记住这件事'), true)
   assert.equal(isExplicitRemember('我不太确定'), false)
+})
+
+test('prompts call the user 主人 instead of the older Ta wording', () => {
+  const talkingPrompts = [
+    PERSONA_TEXT,
+    APPRAISAL_SYSTEM_PROMPT,
+    MEMORY_CLASSIFY_SYSTEM_PROMPT,
+    MEMORY_QUERY_SYSTEM_PROMPT,
+  ]
+  for (const prompt of [...talkingPrompts, HABIT_REVIEW_SYSTEM_PROMPT]) {
+    assert.doesNotMatch(prompt, /\bTa\b/)
+  }
+  for (const prompt of talkingPrompts) {
+    assert.match(prompt, /主人/)
+  }
 })
 
 test('memory store: insert, dedupe, filters, Chinese FTS, details and logs', () => {

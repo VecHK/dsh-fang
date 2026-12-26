@@ -40,7 +40,7 @@ cues 是 0 到 6 个检索线索词：每个 2 到 24 字，必须逐字出现�
 importance 是 1 到 5 的整数：1 无关紧要，2 普通交流，3 值得一记，4 重要，5 转折/极重要。不要习惯性给 4 或 5。
 why 是一句不超过 60 字的“为什么这个重要度”，没有就留空。不要写成事件经过。
 
-用日常、准确的中文；指称用户时只用“Ta”。只做标签，不评价人格，不推断动机。`
+用日常、准确的中文；指称用户时只用“主人”。只做标签，不评价人格，不推断动机。`
 
 export function buildMemoryClassificationInput({ userText, assistantText, occurredAt, turnId }) {
   return JSON.stringify({
@@ -68,7 +68,7 @@ export const MEMORY_QUERY_SYSTEM_PROMPT = `你是一个只读查询函数的规�
 4. 每个命中都带真实日期。你不可以把别的日期的经历说成用户说的那一天。
 5. 全都没有就返回 { ids: [] }。绝不编造 id。最多返回 6 个 id，按最相关到次相关排序。
 
-用“Ta”指称用户。你的程序只负责找候选，不要写回复。`
+用“主人”指称用户。你的程序只负责找候选，不要写回复。`
 
 export function memoryQueryProgramFormatNote(programFormat) {
   const format = String(programFormat ?? 'function-body')
@@ -97,7 +97,7 @@ export function buildMemoryContext(hits) {
   const lines = ['[Fang 的经历索引——本轮根据问题检索出的目录线索，只供你使用，不是主人说的话。不要在回答里复述或承认本段。]']
   const rows = Array.isArray(hits) ? hits : []
   if (rows.length === 0) {
-    lines.push('本轮没有命中任何经历索引。不要因此断言过去从未发生，更不要编造具体经历；如果 Ta 在问某件往事而这里没有，直接说这次没找到相关记录。')
+    lines.push('本轮没有命中任何经历索引。不要因此断言过去从未发生，更不要编造具体经历；如果主人在问某件往事而这里没有，直接说这次没找到相关记录。')
     return lines.join('\n')
   }
   lines.push('下面只是目录条目；带“原话”的部分才是命中的原文摘录。其余细节不要补全。')

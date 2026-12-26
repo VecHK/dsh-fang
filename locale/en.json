@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Fang state",
+    "description": "Fang mode: a bone-deep belief store with a state viewer and snapshot import/export.",
+    "detail": "docs/DETAIL.md"
+  }
+}

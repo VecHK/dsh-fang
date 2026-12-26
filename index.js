@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { chmodSync, mkdirSync } from 'node:fs'
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -54,12 +54,19 @@ import {
   memoryQueryProgramFormatNote,
 } from './memory-prompts.js'
 import {
+  explicitDayWindow,
   extractQueryProgram,
   fallbackRecall,
   localDateString,
   makeMemoryBindings,
   normalizeSelectedIds,
 } from './memory-recall.js'
+import {
+  applyStateReconcile,
+  buildStateReconcileInput,
+  normalizeStateReconcile,
+  STATE_RECONCILE_SYSTEM_PROMPT,
+} from './state-reconcile.js'
 
 export const name = 'fang'
 export const inject = ['storageDomain', 'sessions', 'llm', 'systemPrompt', 'agents', 'agentPresets']
@@ -370,6 +377,111 @@ export async function apply(ctx) {
     }
   }
 
+  async function readSessionForReconcile(sessionId) {
+    const transcript = []
+    let selection = null
+    if (!sessionId) return { transcript, selection }
+    const query = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : ctx.sessionQuery
+    if (!query?.readSession) return { transcript, selection }
+    try {
+      const snapshot = await query.readSession(sessionId)
+      let turn = ''
+      for (const event of snapshot.events ?? []) {
+        if (event.type === 'turn/start') turn = String(event.data?.turn ?? '')
+        if (event.type === 'request/header') {
+          const config = event.data?.header?.config
+          if (config?.provider && config?.model) {
+            selection = {
+              provider: config.provider,
+              model: config.model,
+              ...(config.reasoningEffort !== undefined ? { reasoningEffort: config.reasoningEffort } : {}),
+            }
+          }
+        }
+        if (event.type === 'user/message' && event.data?.source?.kind === 'user') {
+          const text = extractText(event.data.content).trim()
+          if (text) transcript.push({ turnId: turn, role: 'user', text })
+        } else if (event.type === 'assistant/message') {
+          const text = extractText(event.data?.message?.content).trim()
+          if (text) transcript.push({ turnId: turn, role: 'assistant', text })
+        }
+      }
+    } catch (error) {
+      console.warn('[fang] 无法读取用于状态整理的会话：', formatError(error))
+    }
+    return { transcript, selection }
+  }
+
+  function writeReconcileBackup(state) {
+    try {
+      const dir = join(dirname(memoryDbFilePath()), 'backups')
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      const file = join(dir, `reconcile-${stamp}.json`)
+      writeFileSync(file, JSON.stringify(exportSnapshot(state), null, 2), { mode: 0o600 })
+      return file
+    } catch (error) {
+      console.warn('[fang] 无法写入整理前备份：', formatError(error))
+      return null
+    }
+  }
+
+  async function reconcileStateNow() {
+    store.assertLoaded()
+    if (busySessions.size > 0 || habitReviewInFlight) throw new FangError('busy', '还有 Fang 回合在进行中，稍后再试')
+    const release = gateMaintenance()
+    try {
+      const before = store.state
+      const sessionId = [...before.traces].reverse().find((trace) => trace?.sessionId)?.sessionId
+      const read = await readSessionForReconcile(sessionId)
+      let selection = read.selection
+      if (!selection) {
+        for (const runtime of runtimes.values()) {
+          if (runtime.lastSelection?.provider && runtime.lastSelection?.model) {
+            selection = runtime.lastSelection
+            break
+          }
+        }
+      }
+      if (!selection) throw new FangError('reconcile-no-model', '找不到可用于整理状态的模型选择')
+      const text = await streamText(
+        ctx,
+        selection,
+        STATE_RECONCILE_SYSTEM_PROMPT,
+        buildStateReconcileInput(before, read.transcript),
+        undefined,
+        40000,
+      )
+      const parsed = parseJsonObject(text)
+      if (!parsed.ok) throw new FangError('reconcile-invalid', `状态整理结果不是 JSON：${parsed.error}`)
+      const checked = normalizeStateReconcile(parsed.value, before)
+      if (!checked.ok) {
+        throw new FangError('reconcile-invalid', `状态整理方案校验失败：${checked.errors.slice(0, 4).join('；')}`, { errors: checked.errors })
+      }
+      const backupPath = writeReconcileBackup(before)
+      const applied = await store.enqueue((draft) => {
+        if (draft.revision !== before.revision) throw new FangError('stale-reconcile', '整理期间状态已经变化')
+        const changed = applyStateReconcile(draft, checked.value, nowIso())
+        appendAudit(
+          draft,
+          'llm_reconcile',
+          `LLM 整理：改分类/文字 ${changed.beliefsChanged} 条，退场 ${changed.beliefsRetired} 条，需要假设 ${changed.needsResolved} 条`,
+          draft.revision + 1,
+        )
+        return changed
+      })
+      setRuntimeContexts()
+      return {
+        review: checked.value.review,
+        changes: applied.value,
+        revision: applied.revision,
+        backupPath,
+      }
+    } finally {
+      release()
+    }
+  }
+
   async function recallMemories({ sessionId, turnId, question, selection, signal, nowMs }) {
     if (!memory) return ''
     let total
@@ -405,6 +517,20 @@ export async function apply(ctx) {
     let attempts = []
     let ids = []
     let errorText = null
+    const directDay = explicitDayWindow(question, nowMs)
+    let directRows = []
+    if (directDay) {
+      try {
+        directRows = memory.listEpisodes({ fromMs: directDay.from, toMs: directDay.to, limit: MEMORY_INDEX_LIMIT })
+      } catch (error) {
+        memoryError = formatError(error)
+      }
+    }
+    if (directRows.length > 0) {
+      mode = 'date'
+      ids = directRows.map((row) => row.id)
+      attempts = [{ name: 'date-direct', date: directDay.date, count: directRows.length, ok: true }]
+    } else {
     try {
       if (!selection) throw new Error('没有可用于查询规划的模型选择')
       const runtime = typeof ctx.get === 'function' ? ctx.get('ptcRuntime') : ctx.ptcRuntime
@@ -421,7 +547,7 @@ export async function apply(ctx) {
           localDate: localDateString(nowMs),
         }),
         signal,
-        1600,
+        4000,
       )
       program = extractQueryProgram(plannerText)
       if (!program) throw new Error('查询规划器没有返回程序')
@@ -455,6 +581,7 @@ export async function apply(ctx) {
         errorText = `${errorText}；兜底失败：${formatError(fallbackError)}`
         ids = []
       }
+    }
     }
 
     let episodes = []
@@ -513,7 +640,7 @@ export async function apply(ctx) {
             system,
             buildMemoryClassificationInput({ userText, assistantText, occurredAt, turnId }),
             undefined,
-            900,
+            attempt === 0 ? 2500 : 5000,
           )
           const parsed = parseJsonObject(text)
           if (!parsed.ok) {
@@ -536,7 +663,7 @@ export async function apply(ctx) {
     }
     const classificationSucceeded = normalized !== null
     if (!normalized) {
-      normalized = fallbackMemoryClassification()
+      normalized = fallbackMemoryClassification(sourceText)
       if (errorText) memoryError = errorText
       console.warn('[fang] 经历索引分类失败，写入保底索引：', errorText)
     }
@@ -624,7 +751,7 @@ export async function apply(ctx) {
           : `${APPRAISAL_SYSTEM_PROMPT}\n\n上一次返回无法使用（${lastError}）。请重新只输出一个合法的 JSON 对象。`
       let text
       try {
-        text = await streamText(ctx, selection, system, input, signal, 6000)
+        text = await streamText(ctx, selection, system, input, signal, attempt === 0 ? 12000 : 24000)
       } catch (error) {
         if (signal.aborted) throw error
         lastError = `模型调用失败：${formatError(error)}`
@@ -646,7 +773,7 @@ export async function apply(ctx) {
   }
 
   async function recordFailedTrace(sessionId, turn, message) {
-    if (!store.loaded) return
+    if (!store.loaded) return null
     try {
       const failed = {
         id: newId('tr'),
@@ -660,39 +787,22 @@ export async function apply(ctx) {
         appendTrace(draft, failed)
         return null
       })
+      return failed.id
     } catch (error) {
       console.warn('[fang] 无法记录失败的评估轨迹：', formatError(error))
+      return null
     }
   }
 
   async function finishReply(sessionId, turn, traceId, text) {
+    if (!traceId) return
     await store.enqueue((draft) => {
       const trace = draft.traces.find((candidate) => candidate.id === traceId)
       if (!trace) return null
       trace.say = { text: text.slice(0, 4000) }
-      trace.status = 'completed'
-      const compact = text.replace(/\s+/g, ' ').trim()
-      if (compact.length > 0) {
-        const belief = {
-          id: newId('b'),
-          area: 'self',
-          text: `我刚才说过：「${compact.slice(0, 300)}」`,
-          confidence: 100,
-          inertia: 3,
-          status: 'active',
-          evidence: [{
-            sessionId,
-            turnId: String(turn),
-            quote: compact.slice(0, 1000),
-          }],
-          updatedAt: nowIso(),
-        }
-        draft.beliefs.push(belief)
-        if (draft.beliefs.length > 500) draft.beliefs.splice(0, draft.beliefs.length - 500)
-        trace.commit = {
-          note: '把刚说出口的话记成事实，约束后面的话。',
-          selfBeliefId: belief.id,
-        }
+      if (trace.status === 'prepared') {
+        trace.status = 'completed'
+        trace.commit = { note: '回复已保存到轨迹；发言记录不进入自我定位信念。' }
       }
       return null
     })
@@ -773,7 +883,13 @@ export async function apply(ctx) {
       )
       if (signal.aborted) return decision
       if (!outcome.ok) {
-        await recordFailedTrace(sessionId, turn, `内心评估没有通过校验：${outcome.error}`)
+        const failedId = await recordFailedTrace(sessionId, turn, `内心评估没有通过校验：${outcome.error}`)
+        runtime.pending = {
+          traceId: failedId,
+          turnId: String(turn),
+          userText: userText.slice(0, 6000),
+          occurredAt: recalledAt,
+        }
         runtime.contextText = `${buildStateContext({
           state: store.state,
           access: 'owner',
@@ -810,7 +926,13 @@ export async function apply(ctx) {
     } catch (error) {
       if (!signal.aborted) {
         const message = formatError(error)
-        await recordFailedTrace(sessionId, turn, `内心评估失败：${message}`)
+        const failedId = await recordFailedTrace(sessionId, turn, `内心评估失败：${message}`)
+        runtime.pending = {
+          traceId: failedId,
+          turnId: String(turn),
+          userText: userText.slice(0, 6000),
+          occurredAt: Date.now(),
+        }
         runtime.contextText = `${buildStateContext({
           state: store.state,
           access: 'owner',
@@ -1033,6 +1155,8 @@ export async function apply(ctx) {
         return snapshotPayload()
       case 'memorySnapshot':
         return memorySnapshotPayload()
+      case 'reconcileState':
+        return reconcileStateNow()
       case 'session': {
         const id = typeof body.sessionId === 'string' ? body.sessionId : ''
         return sessionInfo(id)

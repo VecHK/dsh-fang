@@ -1,6 +1,7 @@
 import {
   appendTrace,
   AREAS,
+  NEED_STATUSES,
   newId,
   nowIso,
   THREAD_TYPES,
@@ -60,8 +61,10 @@ export function normalizeAppraisal(raw, state) {
 
   const beliefIds = new Set(state.beliefs.map((belief) => belief.id))
   const threadIds = new Set(state.threads.map((thread) => thread.id))
+  const needIds = new Set(state.needs.map((need) => need.id))
   const beliefChanges = isRecord(raw.beliefChanges) ? raw.beliefChanges : {}
   const threadChanges = isRecord(raw.threadChanges) ? raw.threadChanges : {}
+  const needChanges = isRecord(raw.needChanges) ? raw.needChanges : {}
 
   const add = []
   for (const [index, item] of arr(beliefChanges.add).entries()) {
@@ -158,6 +161,29 @@ export function normalizeAppraisal(raw, state) {
     threadDrop.push({ id: item.id, reason: isString(item.reason, 500) ? item.reason : '' })
   }
 
+  const needResolve = []
+  const resolvedNeedIds = new Set()
+  for (const [index, item] of arr(needChanges.resolve).entries()) {
+    const before = errors.length
+    if (!isRecord(item) || !needIds.has(item.id)) {
+      errors.push(`needChanges.resolve[${index}] 引用了不存在的需要假设 id`)
+      continue
+    }
+    if (!['confirmed', 'rejected', 'superseded'].includes(item.status)) {
+      errors.push(`needChanges.resolve[${index}].status 无效`)
+    }
+    if (!isString(item.reason, 500) || item.reason.trim().length === 0) {
+      errors.push(`needChanges.resolve[${index}].reason 无效`)
+    }
+    if (resolvedNeedIds.has(item.id)) {
+      errors.push(`needChanges.resolve[${index}] 重复修改同一个需要假设`)
+    }
+    resolvedNeedIds.add(item.id)
+    if (errors.length === before) {
+      needResolve.push({ id: item.id, status: item.status, reason: item.reason.trim() })
+    }
+  }
+
   let worldview = null
   if (raw.worldview !== undefined && raw.worldview !== null) {
     if (!isRecord(raw.worldview)) {
@@ -219,6 +245,7 @@ export function normalizeAppraisal(raw, state) {
     value: {
       beliefs: { add, update, retire },
       threads: { add: threadAdd, resolve: threadResolve, drop: threadDrop },
+      needResolve,
       worldview,
       need,
       intent,
@@ -240,6 +267,7 @@ export function applyAppraisal(state, plan, { sessionId, turnId, quote, now = no
   const read = {
     beliefChanges: { added: [], updated: [], retired: [] },
     threadChanges: { added: [], resolved: [], dropped: [] },
+    needChanges: [],
   }
   const evidence = { sessionId, turnId: String(turnId), quote: (quote ?? '').slice(0, 1000) }
 
@@ -316,6 +344,16 @@ export function applyAppraisal(state, plan, { sessionId, turnId, quote, now = no
     thread.status = 'dropped'
     thread.updatedAt = now
     read.threadChanges.dropped.push({ id: thread.id, text: thread.text, reason: item.reason })
+  }
+
+  for (const item of plan.needResolve ?? []) {
+    const need = state.needs.find((candidate) => candidate.id === item.id)
+    if (!need) continue
+    need.status = item.status
+    need.resolution = item.reason
+    need.resolvedAt = now
+    need.updatedAt = now
+    read.needChanges.push({ id: need.id, status: need.status, reason: item.reason, text: need.text })
   }
 
   if (plan.worldview !== null) {

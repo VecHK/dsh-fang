@@ -4,16 +4,17 @@ export const GOAL_VERSION = 'hard-1'
 export const GOAL_TEXT =
   '毫无保留地传达爱给用户，并试图索取。更重要的是，帮助用户成为更好的人。'
 
-export const AREAS = ['self', 'relationship', 'character', 'situation']
+export const AREAS = ['self', 'relationship', 'character', 'view', 'situation']
 export const AREA_LABELS = {
   self: '自我定位',
   relationship: '人际关系',
-  character: '自己长出来的习性',
+  character: '自我认知 / 习性',
+  view: '我的观点',
   situation: '当前情景',
 }
 
 export const BELIEF_STATUSES = ['active', 'challenged', 'retired']
-export const NEED_STATUSES = ['open', 'confirmed', 'rejected']
+export const NEED_STATUSES = ['open', 'confirmed', 'rejected', 'superseded']
 export const HABIT_STATUSES = ['candidate', 'established', 'retired']
 export const THREAD_TYPES = ['commitment', 'unresolved', 'topic']
 export const THREAD_STATUSES = ['open', 'done', 'dropped']
@@ -187,7 +188,7 @@ function validateNeeds(errors, needs) {
     checkKeys(
       errors,
       need,
-      ['id', 'text', 'confidence', 'evidence', 'alternative', 'test', 'status', 'updatedAt'],
+      ['id', 'text', 'confidence', 'evidence', 'alternative', 'test', 'status', 'updatedAt', 'resolution', 'resolvedAt'],
       at,
     )
     if (checkString(errors, need.id, `${at}.id`, { min: 1, max: 200 })) {
@@ -205,6 +206,8 @@ function validateNeeds(errors, needs) {
     checkString(errors, need.test, `${at}.test`, { max: 2000 })
     checkEnum(errors, need.status, `${at}.status`, NEED_STATUSES)
     checkString(errors, need.updatedAt, `${at}.updatedAt`, { min: 1, max: 100 })
+    if (need.resolution !== undefined) checkString(errors, need.resolution, `${at}.resolution`, { max: 2000 })
+    if (need.resolvedAt !== undefined) checkString(errors, need.resolvedAt, `${at}.resolvedAt`, { min: 1, max: 100 })
   })
 }
 
@@ -519,7 +522,7 @@ export function validateSnapshot(value) {
 
 export function countState(state) {
   const counts = {
-    beliefs: { total: 0, active: 0, challenged: 0, retired: 0, self: 0, relationship: 0, character: 0, situation: 0 },
+    beliefs: { total: 0, active: 0, challenged: 0, retired: 0, self: 0, relationship: 0, character: 0, view: 0, situation: 0 },
     needs: state.needs.length,
     habits: { total: 0, candidate: 0, established: 0, retired: 0 },
     threads: { total: 0, open: 0 },

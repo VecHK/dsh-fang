@@ -22,19 +22,22 @@ window.__ModuleLoader__.load({
     const AREA_LABEL = {
       self: '自我定位',
       relationship: '人际关系',
-      character: '性格 / 习性',
+      character: '自我认知 / 习性',
+      view: '我的观点',
       situation: '当前情景',
     }
     const AREA_TONE = {
       self: 'blue',
       relationship: 'green',
       character: 'amber',
+      view: 'blue',
       situation: 'purple',
     }
     const BELIEF_STATUS = { active: '在用', challenged: '被质疑', retired: '已退场' }
     const HABIT_STATUS = { candidate: '候选', established: '已成立', retired: '已退场' }
     const THREAD_TYPE = { commitment: '承诺', unresolved: '未解决', topic: '话题' }
     const THREAD_STATUS = { open: '未结', done: '已了', dropped: '放下' }
+    const NEED_STATUS = { open: '待验证', confirmed: '已确认', rejected: '已否定', superseded: '已被取代' }
     const TRACE_STATUS = { prepared: '已准备', completed: '完成', failed: '失败' }
     const WORLD = [
       ['purpose', '目的'],
@@ -357,19 +360,50 @@ window.__ModuleLoader__.load({
       const state = props.snap.state
       const [area, setArea] = useState('all')
       const [scope, setScope] = useState('live')
+      const [reconciling, setReconciling] = useState(false)
+      const [reconNotice, setReconNotice] = useState(null)
+      async function reconcile() {
+        if (!window.confirm('让当前模型读取现有状态与会话，按新类别整理信念和需要假设？整理前会保存备份。')) return
+        setReconciling(true)
+        setReconNotice(null)
+        try {
+          const result = await callFang('reconcileState')
+          setReconNotice(`整理完成：改分类或文字 ${result.changes.beliefsChanged} 条，退场 ${result.changes.beliefsRetired} 条，需要假设 ${result.changes.needsResolved} 条。${result.review ?? ''}`)
+          props.refresh?.()
+        } catch (error) {
+          setReconNotice(`整理失败：${error.message}`)
+        } finally {
+          setReconciling(false)
+        }
+      }
       if (!state) return h(Card, { title: '没有可显示的数据' }, h('p', { className: 'fang-muted' }, '状态库当前不可用。'))
       const beliefs = state.beliefs
         .filter((belief) => area === 'all' || belief.area === area)
         .filter((belief) => (scope === 'live' ? belief.status !== 'retired' : true))
         .slice()
         .reverse()
-      const areas = ['all', 'self', 'relationship', 'character', 'situation']
+      const areas = ['all', 'self', 'relationship', 'character', 'view', 'situation']
       const needs = [...state.needs].reverse().slice(0, 12)
       const habits = state.habits
       const threads = [...state.threads].reverse()
       return h(
         'div',
         null,
+        h(
+          Card,
+          { title: '整理状态（LLM）' },
+          h(
+            'p',
+            { className: 'fang-meta' },
+            '让当前模型按新的类别定义重新归类现有信念，并检查需要假设是否已有结论。程序只校验并应用模型提交的方案。',
+          ),
+          h(
+            'div',
+            { className: 'fang-actions' },
+            Btn({ children: reconciling ? '正在整理…' : '整理现有状态', primary: true, disabled: reconciling, onClick: reconcile }),
+          ),
+          reconNotice ? h('p', { className: 'fang-meta' }, reconNotice) : null,
+        ),
         h(
           Card,
           { title: `信念（${beliefs.length}）` },
@@ -449,13 +483,14 @@ window.__ModuleLoader__.load({
                       'div',
                       { className: 'fang-row-line' },
                       Badge(`把握 ${need.confidence}`, need.confidence >= 70 ? 'green' : 'amber'),
-                      Badge(need.status, need.status === 'open' ? 'amber' : null),
+                      Badge(NEED_STATUS[need.status] ?? need.status, need.status === 'open' ? 'amber' : null),
                       h('span', { className: 'fang-meta' }, timeText(need.updatedAt)),
                     ),
                     h('p', { className: 'fang-row-text' }, need.text),
                     need.alternative ? h('div', { className: 'fang-meta' }, `另一种解释：${need.alternative}`) : null,
                     need.test ? h('div', { className: 'fang-meta' }, `怎样验证：${need.test}`) : null,
                     need.evidence?.length ? h('div', { className: 'fang-meta' }, `依据：${short(need.evidence.join('；'), 500)}`) : null,
+                    need.resolution ? h('div', { className: 'fang-meta' }, `结论：${need.resolution}${need.resolvedAt ? ` · ${timeText(need.resolvedAt)}` : ''}`) : null,
                   ),
                 ),
           ),
@@ -814,7 +849,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    const MEMORY_MODE_LABEL = { ptc: 'PTC 查询', fallback: '兜底检索', empty: '空索引' }
+    const MEMORY_MODE_LABEL = { ptc: 'PTC 查询', fallback: '兜底检索', empty: '空索引', date: '按日期' }
 
     function MemoryTab() {
       const [data, setData] = useState(null)
@@ -927,7 +962,7 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'fang-row-line' },
           h('span', { className: 'fang-mono fang-muted' }, timeText(recall.at)),
-          Badge(MEMORY_MODE_LABEL[recall.mode] ?? recall.mode, recall.mode === 'fallback' ? 'amber' : recall.mode === 'ptc' ? 'blue' : null),
+          Badge(MEMORY_MODE_LABEL[recall.mode] ?? recall.mode, recall.mode === 'fallback' ? 'amber' : recall.mode === 'ptc' || recall.mode === 'date' ? 'blue' : null),
           h('span', { className: 'fang-muted' }, `命中 ${recall.hitIds?.length ?? 0} 条`),
           h('span', { className: 'fang-muted' }, `${recall.durationMs} ms`),
         ),
@@ -1015,7 +1050,7 @@ window.__ModuleLoader__.load({
             : tab === 'overview'
               ? h(OverviewTab, { snap, refresh })
               : tab === 'data'
-                ? h(DataTab, { snap })
+                ? h(DataTab, { snap, refresh })
                 : tab === 'traces'
                   ? h(TracesTab, { snap })
                   : tab === 'memory'

@@ -258,7 +258,7 @@ test('host apply: init, owner turn, trace, session lock, export/import, reset', 
     'trace becomes completed',
   )
   assert.equal(domain.current.traces[0].say.text.includes('没有敷衍'), true)
-  assert.ok(domain.current.beliefs.some((belief) => belief.area === 'self' && belief.text.includes('我刚才说过')))
+  assert.equal(domain.current.beliefs.some((belief) => belief.text.includes('我刚才说过')), false)
   assert.equal(
     await waitForAsync(async () => (await rpc('memorySnapshot', {})).value.stats.total === 1),
     true,

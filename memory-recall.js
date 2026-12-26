@@ -62,6 +62,14 @@ export function resolveDayWindow(phrase, nowMs = Date.now()) {
   return { date: localDateString(from), from, to }
 }
 
+export function explicitDayWindow(question, nowMs = Date.now()) {
+  const text = typeof question === 'string' ? question : ''
+  for (const phrase of ['大前天', '昨天', '前天', '今天', '明天', '后天']) {
+    if (text.includes(phrase)) return resolveDayWindow(phrase, nowMs)
+  }
+  return null
+}
+
 function numericTime(value) {
   if (Number.isFinite(value)) return value
   if (typeof value === 'string') {
@@ -212,13 +220,7 @@ function wordsFromQuestion(question) {
  */
 export function fallbackRecall(store, question, nowMs = Date.now()) {
   const text = typeof question === 'string' ? question : ''
-  let timeWindow = null
-  for (const phrase of ['大前天', '昨天', '前天', '今天', '明天', '后天']) {
-    if (text.includes(phrase)) {
-      timeWindow = resolveDayWindow(phrase, nowMs)
-      break
-    }
-  }
+  const timeWindow = explicitDayWindow(text, nowMs)
   if (timeWindow) {
     const dayHits = store.listEpisodes({ fromMs: timeWindow.from, toMs: timeWindow.to, limit: 6 })
     if (dayHits.length > 0) return { ids: dayHits.map((hit) => hit.id), attempts: [{ name: 'fallback-day', date: timeWindow.date, count: dayHits.length }] }

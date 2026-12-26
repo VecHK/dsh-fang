@@ -119,9 +119,22 @@ export function normalizeMemoryClassification(raw, sourceText) {
   }
 }
 
-/** The fallback row still gives time lookup a chance if classification failed. */
-export function fallbackMemoryClassification() {
-  return { kind: 'other', topics: ['other'], cues: [], importance: 1, why: '' }
+/** The fallback row still gives time/content lookup a chance if classification failed. */
+export function fallbackMemoryClassification(sourceText = '') {
+  const cues = []
+  if (typeof sourceText === 'string' && sourceText.trim().length > 0) {
+    try {
+      const segmenter = new Intl.Segmenter('zh-CN', { granularity: 'word' })
+      for (const part of segmenter.segment(sourceText)) {
+        const word = part.segment.trim()
+        if (!part.isWordLike || word.length < 2 || word.length > 24) continue
+        if (cues.includes(word)) continue
+        cues.push(word)
+        if (cues.length >= 6) break
+      }
+    } catch {}
+  }
+  return { kind: 'other', topics: ['other'], cues, importance: 1, why: '' }
 }
 
 /** How an index row is displayed to the speaking model and in the UI. */

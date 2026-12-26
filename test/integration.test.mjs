@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apply } from '../index.js'
 import { freshState } from '../schema.js'
 
@@ -75,16 +78,44 @@ async function waitFor(predicate, attempts = 200) {
   return predicate()
 }
 
-test('host apply: init, owner turn, trace, session lock, export/import, reset', async () => {
+async function waitForAsync(predicate, attempts = 200) {
+  for (let i = 0; i < attempts; i += 1) {
+    if (await predicate()) return true
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  return await predicate()
+}
+
+test('host apply: init, owner turn, trace, session lock, export/import, reset', async (t) => {
+  const memoryDir = mkdtempSync(join(tmpdir(), 'fang-memory-test-'))
+  process.env.FANG_MEMORY_DB = join(memoryDir, 'episodic.sqlite')
+  t.after(() => rmSync(memoryDir, { recursive: true, force: true }))
   const domain = makeDomain()
   const handlers = new Map()
   const contextProviders = []
   const sessions = new Map()
   const llmCalls = []
   const presetBySession = new Map()
+  const ptcPrograms = []
   let rpc
 
+  const ptcRuntime = {
+    programFormat: 'function-body',
+    resolve: (request) => request,
+    async run(spec) {
+      ptcPrograms.push(spec.program)
+      const namespace = spec.bindings.find((binding) => binding.global === 'memory')
+      try {
+        const fn = new Function('memory', `return (async () => { ${spec.program} })()`)
+        return { value: await fn(namespace?.functions ?? {}) }
+      } catch (error) {
+        return { error: { kind: 'exception', message: error.message } }
+      }
+    },
+  }
+
   const ctx = {
+    get: (name) => name === 'ptcRuntime' ? ptcRuntime : undefined,
     storageDomain: { open: async () => domain },
     sessions: { get: (id) => sessions.get(id), list: () => [] },
     agents: {
@@ -100,7 +131,19 @@ test('host apply: init, owner turn, trace, session lock, export/import, reset', 
     llm: {
       async *stream(options) {
         llmCalls.push(options)
-        yield { type: 'text-delta', index: 0, text: JSON.stringify(appraisal) }
+        const system = String(options.system ?? '')
+        const text = system.includes('写一张很轻的索引卡')
+          ? JSON.stringify({
+              kind: 'self_disclosure',
+              topics: ['relationship'],
+              cues: ['敷衍'],
+              importance: 2,
+              why: '在核对关系里的感受',
+            })
+          : system.includes('只读查询函数')
+            ? "const rows = await memory.search({ text: ['敷衍'], limit: 6 }); return { ids: rows.map((h) => h.id) }"
+            : JSON.stringify(appraisal)
+        yield { type: 'text-delta', index: 0, text }
         yield { type: 'finish', reason: { kind: 'stop' } }
       },
     },
@@ -216,9 +259,48 @@ test('host apply: init, owner turn, trace, session lock, export/import, reset', 
   )
   assert.equal(domain.current.traces[0].say.text.includes('没有敷衍'), true)
   assert.ok(domain.current.beliefs.some((belief) => belief.area === 'self' && belief.text.includes('我刚才说过')))
+  assert.equal(
+    await waitForAsync(async () => (await rpc('memorySnapshot', {})).value.stats.total === 1),
+    true,
+    'memory index row is written after the completed reply',
+  )
+  const memoryAfterTurn = await rpc('memorySnapshot', {})
+  assert.equal(memoryAfterTurn.value.episodes[0].kind, 'self_disclosure')
+  assert.deepEqual(memoryAfterTurn.value.episodes[0].cues, ['敷衍'])
+  assert.equal(memoryAfterTurn.value.episodes[0].hasDetail, false)
 
   for (const handler of handlers.get('session/event') ?? []) {
     handler(session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  }
+
+  // The next owner turn synthesizes a read-only PTC query function, gets the
+  // indexed episode back, and puts it into the context before appraisal.
+  const secondMessage = userMessage('你刚才是不是在敷衍我？')
+  const secondDecision = await preStep(
+    {
+      agent,
+      turn: 2,
+      step: 1,
+      messages: [secondMessage],
+      signal: new AbortController().signal,
+      modelSelection: { provider: 'p', model: 'm' },
+    },
+    async () => ({ kind: 'enter', messages: [secondMessage] }),
+  )
+  assert.equal(secondDecision.kind, 'enter')
+  assert.equal(ptcPrograms.length, 1)
+  assert.match(ptcPrograms[0], /memory\.search/)
+  const contextWithMemory = contextProviders[0].text({ agent })
+  assert.match(contextWithMemory, /Fang 的经历索引/)
+  assert.match(contextWithMemory, /敷衍/)
+  assert.doesNotMatch(contextWithMemory, /没有命中任何经历索引/)
+  const recallAfterSecondTurn = await rpc('memorySnapshot', {})
+  assert.equal(recallAfterSecondTurn.value.recalls[0].mode, 'ptc')
+  assert.equal(recallAfterSecondTurn.value.recalls[0].hitIds.length, 1)
+  const secondAppraisalCall = [...llmCalls].reverse().find((call) => String(call.system).includes('内心评估器'))
+  assert.match(JSON.stringify(secondAppraisalCall.messages), /memoryContext/)
+  for (const handler of handlers.get('session/event') ?? []) {
+    handler(session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
   }
 
   // A fresh session is locked and a wrong passphrase does not unlock it.
@@ -263,4 +345,8 @@ test('host apply: init, owner turn, trace, session lock, export/import, reset', 
   assert.equal(reset.ok, true)
   assert.equal(domain.current.owner, null)
   assert.equal(domain.table('auth').get('owner'), undefined)
+  const memoryAfterReset = await rpc('memorySnapshot', {})
+  assert.equal(memoryAfterReset.ok, true)
+  assert.equal(memoryAfterReset.value.available, true)
+  assert.equal(memoryAfterReset.value.stats.total, 0)
 })

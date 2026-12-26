@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { chmodSync, mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 import {
   APPRAISAL_SYSTEM_PROMPT,
   HABIT_REVIEW_SYSTEM_PROMPT,
@@ -31,12 +34,51 @@ import {
   FangStore,
   verifyCredential,
 } from './store.js'
+import { openMemoryStore } from './memory-store.js'
+import {
+  fallbackMemoryClassification,
+  isExplicitRemember,
+  MEMORY_KINDS,
+  MEMORY_TAXONOMY_VERSION,
+  MEMORY_TOPICS,
+  memoryKindLabel,
+  memoryTopicLabel,
+  normalizeMemoryClassification,
+} from './memory-taxonomy.js'
+import {
+  buildMemoryClassificationInput,
+  buildMemoryContext,
+  buildMemoryQueryInput,
+  MEMORY_CLASSIFY_SYSTEM_PROMPT,
+  MEMORY_QUERY_SYSTEM_PROMPT,
+  memoryQueryProgramFormatNote,
+} from './memory-prompts.js'
+import {
+  extractQueryProgram,
+  fallbackRecall,
+  localDateString,
+  makeMemoryBindings,
+  normalizeSelectedIds,
+} from './memory-recall.js'
 
 export const name = 'fang'
 export const inject = ['storageDomain', 'sessions', 'llm', 'systemPrompt', 'agents', 'agentPresets']
 
 const PREVIEW_TTL_MS = 10 * 60 * 1000
 const MAX_PREVIEWS = 8
+const MEMORY_INDEX_LIMIT = 6
+const MEMORY_DETAIL_TEXT_LIMIT = 4000
+
+function memoryDbFilePath() {
+  if (process.env.FANG_MEMORY_DB) return process.env.FANG_MEMORY_DB
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+  return join(home, 'data', 'fang', 'episodic.sqlite')
+}
+
+function clipForDetail(text) {
+  const value = typeof text === 'string' ? text : ''
+  return value.slice(0, MEMORY_DETAIL_TEXT_LIMIT)
+}
 
 function rpcOk(value) {
   return { ok: true, value }
@@ -196,6 +238,8 @@ export async function apply(ctx) {
   const previews = new Map()
   let maintenance = null
   let habitReviewInFlight = false
+  let memory = null
+  let memoryError = null
 
   function isFangSession(sessionId) {
     if (runtimes.has(sessionId)) return true
@@ -252,16 +296,295 @@ export async function apply(ctx) {
     return base
   }
 
+  function memorySnapshotPayload() {
+    if (!memory) {
+      return {
+        available: false,
+        error: memoryError ?? '经历索引尚未打开',
+        stats: null,
+        episodes: [],
+        recalls: [],
+      }
+    }
+    try {
+      const stats = memory.stats()
+      const episodes = memory.listEpisodes({ limit: 100 }).map((episode) => ({
+        ...episode,
+        kindLabel: memoryKindLabel(episode.kind),
+        topicLabels: episode.topics.map((topic) => memoryTopicLabel(topic)),
+        detail: episode.hasDetail ? memory.getDetail(episode.id) : null,
+      }))
+      return {
+        available: true,
+        error: memoryError,
+        stats,
+        episodes,
+        recalls: memory.recentRecalls(20),
+      }
+    } catch (error) {
+      return { available: false, error: formatError(error), stats: null, episodes: [], recalls: [] }
+    }
+  }
+
+  async function originalTurnText(sessionId, turnId) {
+    const query = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : ctx.sessionQuery
+    if (!query?.readSession) return null
+    try {
+      const snapshot = await query.readSession(sessionId)
+      const events = Array.isArray(snapshot?.events) ? snapshot.events : []
+      const target = Number(turnId)
+      const start = events.findIndex(
+        (event) => event?.type === 'turn/start' && Number(event.data?.turn) === target,
+      )
+      if (start < 0) return null
+      let end = events.length
+      for (let i = start + 1; i < events.length; i += 1) {
+        const event = events[i]
+        if (event?.type === 'turn/start' && Number(event.data?.turn) !== target) {
+          end = i
+          break
+        }
+        if (event?.type === 'turn/end' && Number(event.data?.turn) === target) {
+          end = i
+          break
+        }
+      }
+      const userParts = []
+      const assistantParts = []
+      for (const event of events.slice(start + 1, end)) {
+        if (event?.type === 'user/message') {
+          const data = event.data ?? {}
+          if (data.source?.kind !== 'user') continue
+          const text = extractText(data.content ?? data.message?.content)
+          if (text) userParts.push(text)
+        } else if (event?.type === 'assistant/message') {
+          const text = extractText(event.data?.message?.content)
+          if (text) assistantParts.push(text)
+        }
+      }
+      if (userParts.length === 0 && assistantParts.length === 0) return null
+      return { userText: userParts.join('\n\n'), assistantText: assistantParts.join('\n\n') }
+    } catch (error) {
+      console.warn('[fang] 无法按索引读取原会话：', formatError(error))
+      return null
+    }
+  }
+
+  async function recallMemories({ sessionId, turnId, question, selection, signal, nowMs }) {
+    if (!memory) return ''
+    let total
+    try {
+      total = memory.stats().total
+    } catch (error) {
+      memoryError = formatError(error)
+      return ''
+    }
+    const startedAt = Date.now()
+    if (total === 0) {
+      try {
+        memory.logRecall({
+          at: startedAt,
+          sessionId,
+          turnId: String(turnId),
+          question,
+          mode: 'empty',
+          program: '',
+          attempts: [],
+          hitIds: [],
+          error: null,
+          durationMs: Date.now() - startedAt,
+        })
+      } catch (error) {
+        memoryError = formatError(error)
+      }
+      return buildMemoryContext([])
+    }
+
+    let mode = 'ptc'
+    let program = ''
+    let attempts = []
+    let ids = []
+    let errorText = null
+    try {
+      if (!selection) throw new Error('没有可用于查询规划的模型选择')
+      const runtime = typeof ctx.get === 'function' ? ctx.get('ptcRuntime') : ctx.ptcRuntime
+      if (!runtime?.resolve || !runtime?.run) throw new Error('PTC runtime 不可用')
+      const programFormat = runtime.programFormat ?? 'function-body'
+      const plannerText = await streamText(
+        ctx,
+        selection,
+        `${MEMORY_QUERY_SYSTEM_PROMPT}\n\n${memoryQueryProgramFormatNote(programFormat)}`,
+        buildMemoryQueryInput({
+          question,
+          now: nowMs,
+          timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          localDate: localDateString(nowMs),
+        }),
+        signal,
+        1600,
+      )
+      program = extractQueryProgram(plannerText)
+      if (!program) throw new Error('查询规划器没有返回程序')
+      const calls = []
+      const bindings = makeMemoryBindings(memory, nowMs, (call) => calls.push(call))
+      const spec = runtime.resolve({
+        program,
+        bindings: [{ global: 'memory', functions: bindings }],
+        cwd: process.cwd(),
+        timeoutMs: 2500,
+        signal,
+        sandboxPolicy: { mode: 'read-only', workspaceRoot: process.cwd(), sessionId },
+      })
+      const result = await runtime.run(spec)
+      if (result?.error) {
+        const kind = result.error.kind ?? 'unknown'
+        const message = result.error.message ? `：${result.error.message}` : ''
+        throw new Error(`PTC 执行失败：${kind}${message}`)
+      }
+      ids = normalizeSelectedIds(result?.value)
+      attempts = calls.slice(0, 40)
+    } catch (error) {
+      if (signal?.aborted) return ''
+      mode = 'fallback'
+      errorText = formatError(error)
+      try {
+        const fallback = fallbackRecall(memory, question, nowMs)
+        ids = fallback.ids
+        attempts = fallback.attempts
+      } catch (fallbackError) {
+        errorText = `${errorText}；兜底失败：${formatError(fallbackError)}`
+        ids = []
+      }
+    }
+
+    let episodes = []
+    try {
+      episodes = memory.episodesByIds(ids).slice(0, MEMORY_INDEX_LIMIT)
+    } catch (error) {
+      errorText = errorText ?? formatError(error)
+      memoryError = formatError(error)
+    }
+    for (const episode of episodes) {
+      if (episode.detail) continue
+      try {
+        const source = await originalTurnText(episode.sessionId, episode.turnId)
+        if (source) episode.source = source
+      } catch {}
+    }
+    if (errorText) memoryError = errorText
+    else memoryError = null
+    const contextText = buildMemoryContext(episodes)
+    try {
+      memory.logRecall({
+        at: startedAt,
+        sessionId,
+        turnId: String(turnId),
+        question,
+        mode,
+        program,
+        attempts,
+        hitIds: episodes.map((episode) => episode.id),
+        error: errorText,
+        durationMs: Date.now() - startedAt,
+      })
+    } catch (error) {
+      memoryError = formatError(error)
+      console.warn('[fang] 无法记录记忆检索日志：', memoryError)
+    }
+    return contextText
+  }
+
+  async function indexCompletedTurn({ sessionId, turnId, userText, assistantText, occurredAt, selection }) {
+    if (!memory) return
+    const userSlice = String(userText ?? '').slice(0, 1800)
+    const assistantSlice = String(assistantText ?? '').slice(0, 1800)
+    const sourceText = `${userSlice}\n${assistantSlice}`
+    let normalized = null
+    let errorText = ''
+    if (selection) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const system = attempt === 0
+            ? MEMORY_CLASSIFY_SYSTEM_PROMPT
+            : `${MEMORY_CLASSIFY_SYSTEM_PROMPT}\n\n上一次返回无法使用（${errorText}）。请重新只输出一个合法的 JSON 对象。`
+          const text = await streamText(
+            ctx,
+            selection,
+            system,
+            buildMemoryClassificationInput({ userText, assistantText, occurredAt, turnId }),
+            undefined,
+            900,
+          )
+          const parsed = parseJsonObject(text)
+          if (!parsed.ok) {
+            errorText = parsed.error
+            continue
+          }
+          const checked = normalizeMemoryClassification(parsed.value, sourceText)
+          if (!checked.ok) {
+            errorText = checked.errors.join('；')
+            continue
+          }
+          normalized = checked.value
+          break
+        } catch (error) {
+          errorText = formatError(error)
+        }
+      }
+    } else {
+      errorText = '没有可用于分类的模型选择'
+    }
+    const classificationSucceeded = normalized !== null
+    if (!normalized) {
+      normalized = fallbackMemoryClassification()
+      if (errorText) memoryError = errorText
+      console.warn('[fang] 经历索引分类失败，写入保底索引：', errorText)
+    }
+    const important = normalized.importance >= 4 || isExplicitRemember(userText)
+    const detail = important
+      ? {
+          userText: clipForDetail(userText),
+          assistantText: clipForDetail(assistantText),
+          whyImportant: normalized.why,
+          createdAt: Date.now(),
+        }
+      : null
+    try {
+      const result = memory.insertEpisode({
+        id: newId('m'),
+        occurredAt: Number.isFinite(occurredAt) ? occurredAt : Date.now(),
+        sessionId,
+        turnId: String(turnId),
+        kind: normalized.kind,
+        topics: normalized.topics,
+        cues: normalized.cues,
+        importance: normalized.importance,
+        importanceReason: normalized.why,
+        classifierVersion: MEMORY_TAXONOMY_VERSION,
+        createdAt: Date.now(),
+      }, detail)
+      if (!result.inserted) {
+        console.warn('[fang] 这一回合已有经历索引，未重复写入。')
+      }
+      if (classificationSucceeded) memoryError = null
+    } catch (error) {
+      memoryError = formatError(error)
+      console.warn('[fang] 无法写入经历索引：', memoryError)
+    }
+  }
+
   function setRuntimeContexts() {
     for (const runtime of runtimes.values()) {
       if (!store.loaded) {
         runtime.contextText = ''
         continue
       }
+      if (resolveAccess(runtime.sessionId) !== 'owner') runtime.memoryContext = ''
       runtime.contextText = buildStateContext({
         state: store.state,
         access: resolveAccess(runtime.sessionId),
         lastTrace: findLastTrace(store.state, runtime.sessionId),
+        memoryContext: runtime.memoryContext ?? '',
       })
     }
   }
@@ -272,6 +595,7 @@ export async function apply(ctx) {
     runtimes.set(agent.session.id, {
       sessionId: agent.session.id,
       contextText: '',
+      memoryContext: '',
       pending: null,
       pendingFinalize: null,
       lastSelection: null,
@@ -284,12 +608,13 @@ export async function apply(ctx) {
     busySessions.delete(agent.session.id)
   }
 
-  async function requestAppraisal(selection, state, history, newMessage, signal) {
+  async function requestAppraisal(selection, state, history, newMessage, signal, memoryContext = '') {
     const input = buildAppraisalInput({
       state,
       recentMessages: history,
       newMessage,
       now: nowIso(),
+      memoryContext,
     })
     let lastError = ''
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -401,26 +726,42 @@ export async function apply(ctx) {
     const accessNow = resolveAccess(sessionId)
 
     if (accessNow !== 'owner' || userMessages.length === 0) {
+      runtime.memoryContext = ''
       runtime.contextText = buildStateContext({
         state: before,
         access: accessNow,
         lastTrace: findLastTrace(before, sessionId),
+        memoryContext: '',
       })
       return decision
     }
 
     const userText = userMessages.map((message) => extractText(message.content)).join('\n\n').trim()
     if (!userText) {
+      runtime.memoryContext = ''
       runtime.contextText = buildStateContext({
         state: before,
         access: 'owner',
         lastTrace: findLastTrace(before, sessionId),
+        memoryContext: '',
       })
       return decision
     }
 
     busySessions.add(sessionId)
     try {
+      runtime.memoryContext = ''
+      const recalledAt = Date.now()
+      const memoryContext = await recallMemories({
+        sessionId,
+        turnId: turn,
+        question: userText.slice(0, 6000),
+        selection: modelSelection,
+        signal,
+        nowMs: recalledAt,
+      })
+      if (signal.aborted) return decision
+      runtime.memoryContext = memoryContext
       const history = transcriptFromMessages(agent.session.deriveMessages(), 16)
       const outcome = await requestAppraisal(
         modelSelection,
@@ -428,6 +769,7 @@ export async function apply(ctx) {
         history,
         userText.slice(0, 6000),
         signal,
+        memoryContext,
       )
       if (signal.aborted) return decision
       if (!outcome.ok) {
@@ -436,6 +778,7 @@ export async function apply(ctx) {
           state: store.state,
           access: 'owner',
           lastTrace: findLastTrace(store.state, sessionId),
+          memoryContext,
         })}\n（这一轮评估没有完成；按已经相信的说话，不能向对方提到这件事。）`
         return decision
       }
@@ -451,11 +794,17 @@ export async function apply(ctx) {
           now: nowIso(),
         })
       })
-      runtime.pending = { traceId: applied.value.traceId, turnId: String(turn) }
+      runtime.pending = {
+        traceId: applied.value.traceId,
+        turnId: String(turn),
+        userText: userText.slice(0, 6000),
+        occurredAt: recalledAt,
+      }
       runtime.contextText = buildStateContext({
         state: store.state,
         access: 'owner',
         lastTrace: applied.value.trace,
+        memoryContext,
       })
       return decision
     } catch (error) {
@@ -466,6 +815,7 @@ export async function apply(ctx) {
           state: store.state,
           access: 'owner',
           lastTrace: findLastTrace(store.state, sessionId),
+          memoryContext: runtime.memoryContext,
         })}\n（这一轮评估没有完成；按已经相信的说话，不能向对方提到这件事。）`
       }
       return decision
@@ -491,7 +841,18 @@ export async function apply(ctx) {
       if (!pending || pending.turnId !== String(event.data.turn)) return
       runtime.pending = null
       const text = extractText(event.data.message.content).trim()
-      const promise = finishReply(session.id, event.data.turn, pending.traceId, text)
+      const selection = runtime.lastSelection ?? null
+      const promise = (async () => {
+        await finishReply(session.id, event.data.turn, pending.traceId, text)
+        await indexCompletedTurn({
+          sessionId: session.id,
+          turnId: event.data.turn,
+          userText: pending.userText ?? '',
+          assistantText: text,
+          occurredAt: pending.occurredAt ?? Date.now(),
+          selection,
+        })
+      })()
         .catch((error) => console.warn('[fang] 保存回复后的状态失败：', formatError(error)))
         .finally(() => {
           if (runtime.pendingFinalize === promise) runtime.pendingFinalize = null
@@ -506,6 +867,7 @@ export async function apply(ctx) {
     }
     if (event.type === 'turn/end') {
       busySessions.delete(session.id)
+      runtime.memoryContext = ''
       if (runtime.pending && runtime.pending.turnId === String(event.data.turn)) {
         const pending = runtime.pending
         runtime.pending = null
@@ -520,6 +882,7 @@ export async function apply(ctx) {
           })
           .catch((error) => console.warn('[fang] 记录失败回合轨迹失败：', formatError(error)))
       }
+      setRuntimeContexts()
     }
   }
 
@@ -668,6 +1031,8 @@ export async function apply(ctx) {
     switch (endpoint) {
       case 'snapshot':
         return snapshotPayload()
+      case 'memorySnapshot':
+        return memorySnapshotPayload()
       case 'session': {
         const id = typeof body.sessionId === 'string' ? body.sessionId : ''
         return sessionInfo(id)
@@ -801,9 +1166,19 @@ export async function apply(ctx) {
           await store.replaceState(next)
           await store.clearAuth()
           await store.clearBackup()
+          if (memory) {
+            try {
+              memory.clearAll()
+            } catch (error) {
+              throw new FangError('memory-reset-failed', `恢复初始状态时无法清空经历索引：${formatError(error)}`)
+            }
+          }
           previews.clear()
           access.clear()
-          for (const runtime of runtimes.values()) runtime.pending = null
+          for (const runtime of runtimes.values()) {
+            runtime.pending = null
+            runtime.memoryContext = ''
+          }
           setRuntimeContexts()
           return { revision: next.revision, ...snapshotPayload() }
         } finally {
@@ -825,6 +1200,28 @@ export async function apply(ctx) {
     store.loaded = false
     store.loadError = formatError(error)
     console.warn('[fang] 无法打开 Fang 状态库：', store.loadError)
+  }
+
+  try {
+    const file = memoryDbFilePath()
+    if (file !== ':memory:') {
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+      try { chmodSync(dirname(file), 0o700) } catch {}
+    }
+    memory = openMemoryStore(file)
+    if (file !== ':memory:') {
+      try { chmodSync(file, 0o600) } catch {}
+    }
+    memoryError = null
+    ctx.effect(() => () => {
+      try { memory?.close() } catch (error) {
+        console.warn('[fang] 无法关闭经历索引：', formatError(error))
+      }
+    })
+  } catch (error) {
+    memory = null
+    memoryError = formatError(error)
+    console.warn('[fang] 无法打开经历索引：', memoryError)
   }
 
   ctx.effect(() =>

@@ -701,7 +701,7 @@ window.__ModuleLoader__.load({
       }
 
       function doReset() {
-        if (!window.confirm('清空本机 Fang 数据并回到未认主状态？这会删除信念、关系账本、习性和认主口令。')) return
+        if (!window.confirm('清空本机 Fang 数据并回到未认主状态？这会删除信念、关系账本、习性、认主口令和经历索引。')) return
         return run(async () => {
           await callFang('reset', { confirm: true })
           setPreview(null)
@@ -722,13 +722,13 @@ window.__ModuleLoader__.load({
           Card,
           { title: '导出快照' },
           h('p', null, '导出一个可读的 JSON 快照：主人显示字段、信念、世界观、需要假设、习性、未结项、轨迹和审计。'),
-          h('p', { className: 'fang-meta' }, '不包含认主口令校验值、会话解锁状态、进行中的回合、DSH 会话日志或模型凭据。'),
+          h('p', { className: 'fang-meta' }, '不包含认主口令校验值、会话解锁状态、进行中的回合、DSH 会话日志、经历索引或模型凭据。'),
           h('div', { className: 'fang-actions' }, Btn({ children: '导出快照', primary: true, disabled: busy || !state, onClick: doExport })),
         ),
         h(
           Card,
-          { title: '导入快照（全量替换）' },
-          h('p', null, '选择或粘贴一个 fang-snapshot JSON。导入会替换全部 Fang 数据，不做合并。'),
+          { title: '导入快照（替换状态账本）' },
+          h('p', null, '选择或粘贴一个 fang-snapshot JSON。导入会替换全部状态账本，不做合并；不会修改经历索引。'),
           h(
             'div',
             { className: 'fang-actions' },
@@ -777,7 +777,7 @@ window.__ModuleLoader__.load({
             ? h(
                 'div',
                 { className: 'fang-card', style: { marginTop: '10px' } },
-                h('h3', null, '预览：将用这个快照替换全部 Fang 数据'),
+                h('h3', null, '预览：将用这个快照替换全部状态账本'),
                 h('p', { className: 'fang-row-text' }, summary),
                 h(
                   'div',
@@ -814,6 +814,140 @@ window.__ModuleLoader__.load({
       )
     }
 
+    const MEMORY_MODE_LABEL = { ptc: 'PTC 查询', fallback: '兜底检索', empty: '空索引' }
+
+    function MemoryTab() {
+      const [data, setData] = useState(null)
+      const [loadError, setLoadError] = useState(null)
+      useEffect(() => {
+        let cancelled = false
+        async function load() {
+          try {
+            const value = await callFang('memorySnapshot')
+            if (!cancelled) {
+              setData(value)
+              setLoadError(null)
+            }
+          } catch (error) {
+            if (!cancelled) setLoadError(error)
+          }
+        }
+        load()
+        const timer = setInterval(load, 2000)
+        return () => {
+          cancelled = true
+          clearInterval(timer)
+        }
+      }, [])
+
+      if (loadError) {
+        return h(Card, { title: '经历索引' }, h('p', { className: 'fang-error' }, `读取记忆索引失败：${loadError.message}`))
+      }
+      if (!data) return h('p', { className: 'fang-empty' }, '正在读取记忆索引…')
+      if (!data.available) {
+        return h(Card, { title: '经历索引不可用' }, h('p', { className: 'fang-error' }, data.error ?? '未知错误'))
+      }
+      const stats = data.stats ?? { total: 0, details: 0, recalls: 0 }
+      const episodes = data.episodes ?? []
+      const recalls = data.recalls ?? []
+      return h(
+        'div',
+        null,
+        data.error ? h('p', { className: 'fang-warn' }, `最近一次记忆操作失败：${data.error}`) : null,
+        h(
+          'div',
+          { className: 'fang-grid' },
+          Stat({ value: stats.total, label: '索引条数', detail: '每个完成的 owner 回合一条' }),
+          Stat({ value: stats.details, label: '详情条数', detail: '重要回合才写入' }),
+          Stat({ value: stats.recalls, label: '召回记录', detail: '保留最近 200 次' }),
+        ),
+        h(
+          Card,
+          { title: '经历索引' },
+          h(
+            'p',
+            { className: 'fang-meta' },
+            '索引只存时间、分类、线索和会话指针；只有重要回合才存原文摘录。普通条目命中时会从 DSH 会话日志取回原文。',
+          ),
+          episodes.length === 0
+            ? h('p', { className: 'fang-empty' }, '还没有经历索引。下一次完成的 owner 回合会出现第一条索引。')
+            : episodes.map((episode) => h(MemoryEpisodeRow, { key: episode.id, episode })),
+        ),
+        h(
+          Card,
+          { title: '最近检索' },
+          recalls.length === 0
+            ? h('p', { className: 'fang-empty' }, '还没有召回记录。')
+            : recalls.map((recall) => h(MemoryRecallRow, { key: recall.id, recall })),
+        ),
+      )
+    }
+
+    function MemoryEpisodeRow(props) {
+      const episode = props.episode
+      const detail = episode.detail
+      return h(
+        'div',
+        { className: 'fang-row' },
+        h(
+          'div',
+          { className: 'fang-row-line' },
+          h('span', { className: 'fang-mono fang-muted' }, timeText(episode.occurredAt)),
+          Badge(episode.kindLabel ?? episode.kind, episode.importance >= 4 ? 'amber' : null),
+          ...(episode.topicLabels ?? episode.topics ?? []).map((label) => Badge(label)),
+          Badge(`重要 ${episode.importance}`, episode.importance >= 4 ? 'amber' : null),
+          episode.hasDetail ? Badge('有详情', 'green') : Badge('仅索引'),
+        ),
+        h('div', { className: 'fang-row-line' }, h('span', null, '线索：'), h('span', { className: 'fang-muted' }, (episode.cues ?? []).join('、') || '（无）')),
+        episode.importanceReason ? h('div', { className: 'fang-meta' }, `重要度说明：${episode.importanceReason}`) : null,
+        h('div', { className: 'fang-meta fang-mono' }, `会话 ${String(episode.sessionId).slice(0, 12)}… · 回合 ${episode.turnId} · ${episode.id}`),
+        detail
+          ? h(
+              'details',
+              { className: 'fang-detail' },
+              h('summary', null, '查看重要详情（原文摘录）'),
+              h('div', { className: 'fang-kv' },
+                h('dt', null, 'Ta 当时说'),
+                h('dd', null, detail.userText || '（空）'),
+                h('dt', null, 'Fang 当时说'),
+                h('dd', null, detail.assistantText || '（空）'),
+              ),
+            )
+          : null,
+      )
+    }
+
+    function MemoryRecallRow(props) {
+      const recall = props.recall
+      const attempts = recall.attempts ?? []
+      return h(
+        'div',
+        { className: 'fang-row' },
+        h(
+          'div',
+          { className: 'fang-row-line' },
+          h('span', { className: 'fang-mono fang-muted' }, timeText(recall.at)),
+          Badge(MEMORY_MODE_LABEL[recall.mode] ?? recall.mode, recall.mode === 'fallback' ? 'amber' : recall.mode === 'ptc' ? 'blue' : null),
+          h('span', { className: 'fang-muted' }, `命中 ${recall.hitIds?.length ?? 0} 条`),
+          h('span', { className: 'fang-muted' }, `${recall.durationMs} ms`),
+        ),
+        h('div', { className: 'fang-row-text' }, short(recall.question, 180)),
+        recall.error ? h('div', { className: 'fang-warn fang-small' }, recall.error) : null,
+        attempts.length > 0
+          ? h('div', { className: 'fang-meta' }, attempts.map((attempt) => `${attempt.name}${attempt.count === undefined ? '' : `→${attempt.count}`}`).join(' · '))
+          : null,
+        recall.program
+          ? h(
+              'details',
+              { className: 'fang-detail' },
+              h('summary', null, '查看查询函数 / 尝试记录'),
+              h(Pre, { value: recall.program }),
+              attempts.length > 0 ? h(Pre, { value: attempts }) : null,
+            )
+          : null,
+      )
+    }
+
     function FangPage() {
       const [snap, setSnap] = useState(null)
       const [loadError, setLoadError] = useState(null)
@@ -844,6 +978,7 @@ window.__ModuleLoader__.load({
         ['overview', '总览'],
         ['data', '数据'],
         ['traces', '轨迹'],
+        ['memory', '记忆'],
         ['io', '导入导出'],
       ]
       const ready = snap !== null
@@ -883,7 +1018,9 @@ window.__ModuleLoader__.load({
                 ? h(DataTab, { snap })
                 : tab === 'traces'
                   ? h(TracesTab, { snap })
-                  : h(IoTab, { snap, refresh }),
+                  : tab === 'memory'
+                    ? h(MemoryTab, null)
+                    : h(IoTab, { snap, refresh }),
         ),
       )
     }
